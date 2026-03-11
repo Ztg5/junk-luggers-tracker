@@ -1,0 +1,58 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../app/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model Company {
+  id        Int          @id @default(autoincrement())
+  name      String
+  code      String       @unique
+  createdAt DateTime     @default(now())
+  members   CrewMember[]
+  receipts  Receipt[]
+  donations Donation[]
+}
+
+model CrewMember {
+  id        Int        @id @default(autoincrement())
+  name      String
+  companyId Int
+  isAdmin   Boolean    @default(false)
+  createdAt DateTime   @default(now())
+  company   Company    @relation(fields: [companyId], references: [id])
+  receipts  Receipt[]
+  donations Donation[]
+}
+
+model Receipt {
+  id           Int        @id @default(autoincrement())
+  vendor       String
+  amount       Float
+  date         String
+  category     String
+  description  String?
+  confidence   String
+  imageData    String?    @db.Text
+  crewMemberId Int
+  companyId    Int
+  createdAt    DateTime   @default(now())
+  crewMember   CrewMember @relation(fields: [crewMemberId], references: [id])
+  company      Company    @relation(fields: [companyId], references: [id])
+}
+
+model Donation {
+  id           Int        @id @default(autoincrement())
+  weight       Float
+  job          String?
+  notes        String?
+  date         String
+  crewMemberId Int
+  companyId    Int
+  createdAt    DateTime   @default(now())
+  crewMember   CrewMember @relation(fields: [crewMemberId], references: [id])
+  company      Company    @relation(fields: [companyId], references: [id])
+}

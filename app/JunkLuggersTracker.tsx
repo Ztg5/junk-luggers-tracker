@@ -1,9 +1,6 @@
 'use client';
 
-import { useState, useRef, useCallback, CSSProperties } from "react";
-
-// ── Utility: generate unique IDs ──
-const uid = () => Math.random().toString(36).slice(2, 10);
+import { useState, useRef, useCallback, useEffect, CSSProperties } from "react";
 
 // ── Utility: format currency ──
 const fmt = (n: number | string) => "$" + Number(n || 0).toFixed(2);
@@ -108,43 +105,31 @@ const TrashIcon = () => (
   </svg>
 );
 
-// ── Excel Export ──
-function exportToExcel(receipts: any[], donations: any[], type = "receipts") {
-  let csv = "";
-  if (type === "receipts") {
-    csv = "Date,Vendor,Amount,Category,Description,Crew Member\n";
-    receipts.forEach((r) => {
-      csv += `"${r.date}","${r.vendor}","${r.amount}","${r.category}","${r.description || ""}","${r.crewMember || ""}"\n`;
-    });
-  } else {
-    csv = "Date,Weight (lbs),Job/Tag,Notes,Crew Member\n";
-    donations.forEach((d) => {
-      csv += `"${d.date}","${d.weight}","${d.job || ""}","${d.notes || ""}","${d.crewMember || ""}"\n`;
-    });
-  }
-  const blob = new Blob([csv], { type: "text/csv" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = `${type}-export-${new Date().toISOString().slice(0, 10)}.csv`;
-  a.click();
-  URL.revokeObjectURL(url);
-}
-
 // ══════════════════════════════════════
 // ── MAIN APP ──
 // ══════════════════════════════════════
 export default function JunkLuggersTracker() {
+  // ── Auth state ──
+  const [session, setSession] = useState<{
+    crewMemberId: number;
+    crewMemberName: string;
+    isAdmin: boolean;
+    companyId: number;
+    companyName: string;
+  } | null>(null);
+  const [loginCode, setLoginCode] = useState("");
+  const [loginName, setLoginName] = useState("");
+  const [loginError, setLoginError] = useState("");
+  const [loginLoading, setLoginLoading] = useState(false);
+
+  // ── App state ──
   const [view, setView] = useState("home");
   const [receipts, setReceipts] = useState<any[]>([]);
   const [donations, setDonations] = useState<any[]>([]);
   const [processing, setProcessing] = useState(false);
   const [aiResult, setAiResult] = useState<any>(null);
   const [capturedImage, setCapturedImage] = useState<string | null>(null);
-  const [editingReceipt, setEditingReceipt] = useState<any>(null);
   const [historyTab, setHistoryTab] = useState("receipts");
-  const [crewName, setCrewName] = useState("");
-  const [showCrewSetup, setShowCrewSetup] = useState(true);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // ── Donation form state ──
@@ -152,6 +137,52 @@ export default function JunkLuggersTracker() {
   const [donJob, setDonJob] = useState("");
   const [donNotes, setDonNotes] = useState("");
   const [donDate, setDonDate] = useState(new Date().toISOString().slice(0, 10));
+
+  // ── Load data after login ──
+  const loadData = useCallback(async (companyId: number, crewMemberId: number, isAdmin: boolean) => {
+    const params = new URLSearchParams({ companyId: String(companyId) });
+    if (!isAdmin) {
+      params.set("crewMemberId", String(crewMemberId));
+    }
+    const [rRes, dRes] = await Promise.all([
+      fetch(`/api/receipts?${params}`),
+      fetch(`/api/donations?${params}`),
+    ]);
+    if (rRes.ok) setReceipts(await rRes.json());
+    if (dRes.ok) setDonations(await dRes.json());
+  }, []);
+
+  // ── Join / Login ──
+  const handleJoin = async () => {
+    if (!loginCode.trim() || !loginName.trim()) return;
+    setLoginLoading(true);
+    setLoginError("");
+    try {
+      const res = await fetch("/api/auth/join", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: loginCode.trim(), name: loginName.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setLoginError(data.error || "Failed to join");
+        setLoginLoading(false);
+        return;
+      }
+      const s = {
+        crewMemberId: data.crewMember.id,
+        crewMemberName: data.crewMember.name,
+        isAdmin: data.crewMember.isAdmin,
+        companyId: data.company.id,
+        companyName: data.company.name,
+      };
+      setSession(s);
+      await loadData(s.companyId, s.crewMemberId, s.isAdmin);
+    } catch {
+      setLoginError("Network error");
+    }
+    setLoginLoading(false);
+  };
 
   // ── Handle image capture ──
   const handleImageCapture = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -186,21 +217,27 @@ export default function JunkLuggersTracker() {
     reader.readAsDataURL(file);
   }, []);
 
-  // ── Confirm receipt ──
-  const confirmReceipt = () => {
-    const entry = {
-      id: editingReceipt?.id || uid(),
-      ...aiResult,
-      crewMember: crewName,
-      imageData: capturedImage,
-      timestamp: new Date().toISOString(),
-    };
-    if (editingReceipt) {
-      setReceipts((prev) =>
-        prev.map((r) => (r.id === editingReceipt.id ? entry : r))
-      );
-    } else {
-      setReceipts((prev) => [entry, ...prev]);
+  // ── Confirm receipt (POST to API) ──
+  const confirmReceipt = async () => {
+    if (!session) return;
+    try {
+      const res = await fetch("/api/receipts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...aiResult,
+          amount: Number(aiResult.amount),
+          imageData: capturedImage,
+          crewMemberId: session.crewMemberId,
+          companyId: session.companyId,
+        }),
+      });
+      if (res.ok) {
+        const saved = await res.json();
+        setReceipts((prev) => [saved, ...prev]);
+      }
+    } catch (err) {
+      console.error("Failed to save receipt:", err);
     }
     resetReceiptFlow();
   };
@@ -208,24 +245,35 @@ export default function JunkLuggersTracker() {
   const resetReceiptFlow = () => {
     setAiResult(null);
     setCapturedImage(null);
-    setEditingReceipt(null);
     setProcessing(false);
     setView("home");
+    // Reset the file input so the same file can be selected again
+    if (fileInputRef.current) fileInputRef.current.value = "";
   };
 
-  // ── Submit donation ──
-  const submitDonation = () => {
-    if (!donWeight) return;
-    const entry = {
-      id: uid(),
-      weight: Number(donWeight),
-      job: donJob,
-      notes: donNotes,
-      date: donDate,
-      crewMember: crewName,
-      timestamp: new Date().toISOString(),
-    };
-    setDonations((prev) => [entry, ...prev]);
+  // ── Submit donation (POST to API) ──
+  const submitDonation = async () => {
+    if (!donWeight || !session) return;
+    try {
+      const res = await fetch("/api/donations", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          weight: Number(donWeight),
+          job: donJob || null,
+          notes: donNotes || null,
+          date: donDate,
+          crewMemberId: session.crewMemberId,
+          companyId: session.companyId,
+        }),
+      });
+      if (res.ok) {
+        const saved = await res.json();
+        setDonations((prev) => [saved, ...prev]);
+      }
+    } catch (err) {
+      console.error("Failed to save donation:", err);
+    }
     setDonWeight("");
     setDonJob("");
     setDonNotes("");
@@ -234,8 +282,18 @@ export default function JunkLuggersTracker() {
   };
 
   // ── Delete handlers ──
-  const deleteReceipt = (id: string) => setReceipts((p) => p.filter((r) => r.id !== id));
-  const deleteDonation = (id: string) => setDonations((p) => p.filter((d) => d.id !== id));
+  const deleteReceipt = (id: number) => setReceipts((p) => p.filter((r) => r.id !== id));
+  const deleteDonation = (id: number) => setDonations((p) => p.filter((d) => d.id !== id));
+
+  // ── Admin export ──
+  const handleExport = async (type: string) => {
+    if (!session) return;
+    const params = new URLSearchParams({
+      companyId: String(session.companyId),
+      type,
+    });
+    window.location.href = `/api/admin/export?${params}`;
+  };
 
   // ── Stats ──
   const totalExpenses = receipts.reduce((s, r) => s + Number(r.amount || 0), 0);
@@ -528,11 +586,15 @@ export default function JunkLuggersTracker() {
     },
   };
 
-  // ── Crew name setup ──
-  if (showCrewSetup) {
+  const fontLink = <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700;800&display=swap" rel="stylesheet" />;
+
+  // ══════════════════════════════════════
+  // ── LOGIN SCREEN ──
+  // ══════════════════════════════════════
+  if (!session) {
     return (
       <div style={styles.app}>
-        <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+        {fontLink}
         <div style={{ padding: "60px 24px", textAlign: "center" as const }}>
           <div style={{ fontSize: 48, marginBottom: 16 }}>🚛</div>
           <h1 style={{ fontSize: 26, fontWeight: 800, marginBottom: 8, letterSpacing: "-0.03em", color: "#1B4332" }}>
@@ -541,22 +603,44 @@ export default function JunkLuggersTracker() {
           <p style={{ color: "#888", fontSize: 14, marginBottom: 40 }}>
             Snap receipts. Track donations. Save time.
           </p>
+          <div style={{ ...styles.inputGroup, marginBottom: 16 }}>
+            <label style={{ ...styles.label, textAlign: "left" as const }}>Company Code</label>
+            <input
+              style={styles.input}
+              placeholder="e.g. LUGGERS"
+              value={loginCode}
+              onChange={(e) => setLoginCode(e.target.value.toUpperCase())}
+              onFocus={(e) => (e.target.style.borderColor = "#2D6A4F")}
+              onBlur={(e) => (e.target.style.borderColor = "#E8E4DE")}
+            />
+          </div>
           <div style={styles.inputGroup}>
             <label style={{ ...styles.label, textAlign: "left" as const }}>Your Name</label>
             <input
               style={styles.input}
               placeholder="Enter your name..."
-              value={crewName}
-              onChange={(e) => setCrewName(e.target.value)}
+              value={loginName}
+              onChange={(e) => setLoginName(e.target.value)}
               onFocus={(e) => (e.target.style.borderColor = "#2D6A4F")}
               onBlur={(e) => (e.target.style.borderColor = "#E8E4DE")}
             />
           </div>
+          {loginError && (
+            <div style={{ color: "#E85D3A", fontSize: 13, fontWeight: 600, marginTop: 12, textAlign: "left" as const }}>
+              {loginError}
+            </div>
+          )}
           <button
-            style={{ ...styles.submitBtn, marginTop: 20, width: "100%", opacity: crewName.trim() ? 1 : 0.5 }}
-            onClick={() => crewName.trim() && setShowCrewSetup(false)}
+            style={{
+              ...styles.submitBtn,
+              marginTop: 20,
+              width: "100%",
+              opacity: loginCode.trim() && loginName.trim() && !loginLoading ? 1 : 0.5,
+            }}
+            onClick={handleJoin}
+            disabled={loginLoading}
           >
-            Get Started
+            {loginLoading ? "Joining..." : "Join Team"}
           </button>
         </div>
       </div>
@@ -575,7 +659,7 @@ export default function JunkLuggersTracker() {
         : "#E85D3A";
     return (
       <div style={styles.app}>
-        <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+        {fontLink}
         <div style={styles.navBar}>
           <button style={styles.backBtn} onClick={resetReceiptFlow}>
             <ArrowLeft />
@@ -683,7 +767,7 @@ export default function JunkLuggersTracker() {
   if (view === "addReceipt" && processing) {
     return (
       <div style={styles.app}>
-        <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+        {fontLink}
         <style>{`@keyframes spin { to { transform: rotate(360deg); } }`}</style>
         <div style={styles.navBar}>
           <button style={styles.backBtn} onClick={resetReceiptFlow}>
@@ -712,7 +796,7 @@ export default function JunkLuggersTracker() {
   if (view === "addDonation") {
     return (
       <div style={styles.app}>
-        <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+        {fontLink}
         <div style={styles.navBar}>
           <button style={styles.backBtn} onClick={() => setView("home")}>
             <ArrowLeft />
@@ -784,12 +868,12 @@ export default function JunkLuggersTracker() {
   if (view === "history") {
     return (
       <div style={styles.app}>
-        <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+        {fontLink}
         <div style={styles.navBar}>
           <button style={styles.backBtn} onClick={() => setView("home")}>
             <ArrowLeft />
           </button>
-          <span style={styles.navTitle}>History</span>
+          <span style={styles.navTitle}>{session.isAdmin ? "All Company Activity" : "My History"}</span>
         </div>
 
         <div style={{ padding: "16px 0 0" }}>
@@ -818,16 +902,16 @@ export default function JunkLuggersTracker() {
             </button>
           </div>
 
-          <div style={styles.exportBar}>
-            <button
-              style={styles.exportBtn}
-              onClick={() =>
-                exportToExcel(receipts, donations, historyTab)
-              }
-            >
-              <DownloadIcon /> Export to Excel
-            </button>
-          </div>
+          {session.isAdmin && (
+            <div style={styles.exportBar}>
+              <button
+                style={styles.exportBtn}
+                onClick={() => handleExport(historyTab)}
+              >
+                <DownloadIcon /> Export to CSV
+              </button>
+            </div>
+          )}
 
           {historyTab === "receipts" ? (
             receipts.length === 0 ? (
@@ -859,6 +943,9 @@ export default function JunkLuggersTracker() {
                     <div style={{ fontSize: 12, color: "#888", display: "flex", alignItems: "center", gap: 6, marginTop: 2 }}>
                       <span style={{ ...styles.catDot, background: CAT_COLORS[r.category] }} />
                       {r.category} · {fmtDate(r.date)}
+                      {session.isAdmin && r.crewMember && (
+                        <span> · {r.crewMember.name}</span>
+                      )}
                     </div>
                   </div>
                   <div style={{ fontWeight: 700, fontSize: 16, marginRight: 8 }}>{fmt(r.amount)}</div>
@@ -900,6 +987,9 @@ export default function JunkLuggersTracker() {
                     {d.job && <span>{d.job} · </span>}
                     {fmtDate(d.date)}
                     {d.notes && <span> · {d.notes}</span>}
+                    {session.isAdmin && d.crewMember && (
+                      <span> · {d.crewMember.name}</span>
+                    )}
                   </div>
                 </div>
                 <button
@@ -923,7 +1013,7 @@ export default function JunkLuggersTracker() {
   // ══════════════════════════════════════
   return (
     <div style={styles.app}>
-      <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+      {fontLink}
       <input
         ref={fileInputRef}
         type="file"
@@ -936,33 +1026,58 @@ export default function JunkLuggersTracker() {
       <div style={styles.header}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
           <div>
-            <div style={styles.headerTitle}>Hey, {crewName} 👋</div>
-            <div style={styles.headerSub}>{new Date().toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" })}</div>
+            <div style={styles.headerTitle}>Hey, {session.crewMemberName} 👋</div>
+            <div style={styles.headerSub}>
+              {session.companyName}
+              {session.isAdmin && " · Admin"}
+              {" · "}
+              {new Date().toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" })}
+            </div>
           </div>
-          <button
-            onClick={() => setView("history")}
-            style={{
-              background: "rgba(255,255,255,0.15)",
-              border: "none",
-              borderRadius: 12,
-              padding: "10px 14px",
-              color: "white",
-              fontSize: 12,
-              fontWeight: 600,
-              fontFamily: "inherit",
-              cursor: "pointer",
-            }}
-          >
-            History
-          </button>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button
+              onClick={() => setView("history")}
+              style={{
+                background: "rgba(255,255,255,0.15)",
+                border: "none",
+                borderRadius: 12,
+                padding: "10px 14px",
+                color: "white",
+                fontSize: 12,
+                fontWeight: 600,
+                fontFamily: "inherit",
+                cursor: "pointer",
+              }}
+            >
+              {session.isAdmin ? "All Activity" : "History"}
+            </button>
+            <button
+              onClick={() => { setSession(null); setReceipts([]); setDonations([]); }}
+              style={{
+                background: "rgba(255,255,255,0.1)",
+                border: "none",
+                borderRadius: 12,
+                padding: "10px 12px",
+                color: "rgba(255,255,255,0.7)",
+                fontSize: 11,
+                fontWeight: 600,
+                fontFamily: "inherit",
+                cursor: "pointer",
+              }}
+            >
+              Log out
+            </button>
+          </div>
         </div>
       </div>
 
       <div style={styles.statsRow}>
         <div style={styles.statCard}>
-          <div style={styles.statLabel}>Today&apos;s Expenses</div>
-          <div style={{ ...styles.statValue, color: "#E85D3A" }}>{fmt(todayExpenses)}</div>
-          <div style={styles.statSub}>{todayReceipts.length} receipt{todayReceipts.length !== 1 ? "s" : ""}</div>
+          <div style={styles.statLabel}>{session.isAdmin ? "All Expenses" : "Today\u2019s Expenses"}</div>
+          <div style={{ ...styles.statValue, color: "#E85D3A" }}>{fmt(session.isAdmin ? totalExpenses : todayExpenses)}</div>
+          <div style={styles.statSub}>
+            {session.isAdmin ? receipts.length : todayReceipts.length} receipt{(session.isAdmin ? receipts.length : todayReceipts.length) !== 1 ? "s" : ""}
+          </div>
         </div>
         <div style={styles.statCard}>
           <div style={styles.statLabel}>Total Donated</div>
@@ -1023,24 +1138,30 @@ export default function JunkLuggersTracker() {
         <>
           <div style={styles.sectionTitle}>Recent Activity</div>
           {[...receipts, ...donations]
-            .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
+            .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
             .slice(0, 5)
             .map((item) =>
               "amount" in item ? (
-                <div key={item.id} style={styles.listItem}>
+                <div key={"r" + item.id} style={styles.listItem}>
                   <span style={{ ...styles.catDot, background: CAT_COLORS[item.category] }} />
                   <div style={{ flex: 1 }}>
                     <span style={{ fontWeight: 600, fontSize: 14 }}>{item.vendor}</span>
-                    <span style={{ fontSize: 12, color: "#888", marginLeft: 8 }}>{item.category}</span>
+                    <span style={{ fontSize: 12, color: "#888", marginLeft: 8 }}>
+                      {item.category}
+                      {session.isAdmin && item.crewMember && ` · ${item.crewMember.name}`}
+                    </span>
                   </div>
                   <span style={{ fontWeight: 700, fontSize: 15 }}>{fmt(item.amount)}</span>
                 </div>
               ) : (
-                <div key={item.id} style={styles.listItem}>
+                <div key={"d" + item.id} style={styles.listItem}>
                   <span style={{ ...styles.catDot, background: "#45B69C" }} />
                   <div style={{ flex: 1 }}>
                     <span style={{ fontWeight: 600, fontSize: 14 }}>Donation</span>
-                    {item.job && <span style={{ fontSize: 12, color: "#888", marginLeft: 8 }}>{item.job}</span>}
+                    <span style={{ fontSize: 12, color: "#888", marginLeft: 8 }}>
+                      {item.job || ""}
+                      {session.isAdmin && item.crewMember && ` · ${item.crewMember.name}`}
+                    </span>
                   </div>
                   <span style={{ fontWeight: 700, fontSize: 15, color: "#2D6A4F" }}>{fmtLbs(item.weight)}</span>
                 </div>
@@ -1052,7 +1173,7 @@ export default function JunkLuggersTracker() {
       {/* All-time total footer */}
       {receipts.length > 0 && (
         <div style={{ padding: "20px", textAlign: "center" as const, color: "#999", fontSize: 12 }}>
-          All-time expenses: {fmt(totalExpenses)} across {receipts.length} receipts
+          {session.isAdmin ? "Company total" : "All-time"}: {fmt(totalExpenses)} across {receipts.length} receipts
         </div>
       )}
     </div>
